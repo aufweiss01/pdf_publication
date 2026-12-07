@@ -1,0 +1,10 @@
+<!-- DTD for publishing/design-values.xml (pdf_publication, configuration protocol section 6) -->
+<!-- Describes only the allowed form (elements, attributes), not the actual values. -->
+<!-- Supported fields (v1.0.0): heading-color. -->
+<!-- New fields are a capability extension (MINOR); no existing file has to change. -->
+
+<!ELEMENT design-value-set (design-value)*>
+
+<!ELEMENT design-value EMPTY>
+<!ATTLIST design-value field CDATA #REQUIRED>
+<!ATTLIST design-value value CDATA #REQUIRED>

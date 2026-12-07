@@ -1,0 +1,94 @@
+name: 'PDF publication'
+description: 'Checks publishing/design-values.xml (structure and content, A/B) and builds the PDF with DITA-OT and com.aufweiss01.pdf. Never blocks because of design-values.xml (warning); blocks on DITA-OT messages with severity E/F, a failed DITA-OT process or changed source files.'
+
+inputs:
+  project-design-values:
+    description: 'Path to publishing/design-values.xml from A. Leave empty for "B only".'
+    required: false
+    default: 'publishing/design-values.xml'
+  shared-design-values:
+    description: 'Path to publishing/design-values.xml from B. Empty = A only.'
+    required: false
+    default: ''
+  root:
+    description: 'Root map for the PDF build, e.g. contents/project_content.ditamap (A, A+B) or contents/shared_content.ditamap (B only). Its folder is the source root whose DITA files must stay unchanged.'
+    required: true
+  output-folder:
+    description: 'Target folder for the PDF.'
+    required: false
+    default: 'output/pdf'
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+
+    - name: Check xmllint/xmlcatalog
+      shell: bash
+      run: |
+        if ! command -v xmllint >/dev/null 2>&1 || ! command -v xmlcatalog >/dev/null 2>&1; then
+          sudo apt-get update && sudo apt-get install -y libxml2-utils
+        fi
+
+    - name: Check whether DITA-OT is already on PATH
+      id: dita-check
+      shell: bash
+      run: |
+        if command -v dita >/dev/null 2>&1; then
+          echo "found=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "found=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore DITA-OT cache (only if not on PATH)
+      if: steps.dita-check.outputs.found != 'true'
+      id: dita-ot-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/dita-ot-4.4
+        key: dita-ot-4.4.0
+
+    - name: Download DITA-OT (only on cache miss)
+      if: steps.dita-check.outputs.found != 'true' && steps.dita-ot-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        curl -sL -o "$RUNNER_TEMP/dita-ot.zip" https://github.com/dita-ot/dita-ot/releases/download/4.4/dita-ot-4.4.zip
+        unzip -q "$RUNNER_TEMP/dita-ot.zip" -d "$RUNNER_TEMP"
+        rm "$RUNNER_TEMP/dita-ot.zip"
+
+    # Save right away, not at the end of the job: otherwise actions/cache
+    # only saves after a successful job (never when a check fails).
+    - name: Save DITA-OT cache (only after a fresh download)
+      if: steps.dita-check.outputs.found != 'true' && steps.dita-ot-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/dita-ot-4.4
+        key: dita-ot-4.4.0
+
+    - name: Add DITA-OT to PATH
+      if: steps.dita-check.outputs.found != 'true'
+      shell: bash
+      run: echo "${{ runner.temp }}/dita-ot-4.4/bin" >> "$GITHUB_PATH"
+
+    - name: Check and merge design-values.xml
+      shell: bash
+      run: |
+        ARGS="--catalog ${{ github.action_path }}/../../../schema/catalog.xml --merged-output ${{ github.action_path }}/../../../plugin/com.aufweiss01.pdf/cfg/fo/attrs/design-values-merged.xml --summary"
+        if [ -n "${{ inputs.project-design-values }}" ]; then
+          ARGS="$ARGS --project-values ${{ inputs.project-design-values }}"
+        fi
+        if [ -n "${{ inputs.shared-design-values }}" ]; then
+          ARGS="$ARGS --shared-values ${{ inputs.shared-design-values }}"
+        fi
+        python ${{ github.action_path }}/check_design_values.py $ARGS
+
+    - name: Build PDF
+      shell: bash
+      run: |
+        python ${{ github.action_path }}/build_pdf.py \
+          --input "${{ inputs.root }}" \
+          --output "${{ inputs.output-folder }}" \
+          --plugin-source ${{ github.action_path }}/../../../plugin/com.aufweiss01.pdf \
+          --summary
