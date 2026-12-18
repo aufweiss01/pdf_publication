@@ -13,6 +13,10 @@ inputs:
   root:
     description: 'Root map for the PDF build, e.g. contents/project_content.ditamap (A, A+B) or contents/shared_content.ditamap (B only). Its folder is the source root whose DITA files must stay unchanged.'
     required: true
+  filter:
+    description: 'Filter file (DITAVAL) for the build, e.g. contents/filters/project_content.ditaval. Empty = no filter. A missing file stops the build.'
+    required: false
+    default: ''
   output-folder:
     description: 'Target folder for the PDF.'
     required: false
@@ -45,7 +49,7 @@ runs:
     - name: Restore DITA-OT cache (only if not on PATH)
       if: steps.dita-check.outputs.found != 'true'
       id: dita-ot-cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v5
       with:
         path: ${{ runner.temp }}/dita-ot-4.4
         key: dita-ot-4.4.0
@@ -54,7 +58,7 @@ runs:
       if: steps.dita-check.outputs.found != 'true' && steps.dita-ot-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        curl -sL -o "$RUNNER_TEMP/dita-ot.zip" https://github.com/dita-ot/dita-ot/releases/download/4.4/dita-ot-4.4.zip
+        curl -fsSL -o "$RUNNER_TEMP/dita-ot.zip" https://github.com/dita-ot/dita-ot/releases/download/4.4/dita-ot-4.4.zip
         unzip -q "$RUNNER_TEMP/dita-ot.zip" -d "$RUNNER_TEMP"
         rm "$RUNNER_TEMP/dita-ot.zip"
 
@@ -62,7 +66,7 @@ runs:
     # only saves after a successful job (never when a check fails).
     - name: Save DITA-OT cache (only after a fresh download)
       if: steps.dita-check.outputs.found != 'true' && steps.dita-ot-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v5
       with:
         path: ${{ runner.temp }}/dita-ot-4.4
         key: dita-ot-4.4.0
@@ -70,25 +74,37 @@ runs:
     - name: Add DITA-OT to PATH
       if: steps.dita-check.outputs.found != 'true'
       shell: bash
-      run: echo "${{ runner.temp }}/dita-ot-4.4/bin" >> "$GITHUB_PATH"
+      run: echo "$RUNNER_TEMP/dita-ot-4.4/bin" >> "$GITHUB_PATH"
 
+    # Inputs reach the scripts only as environment variables, never with
+    # an expression in the script text: file names could contain commands.
     - name: Check and merge design-values.xml
       shell: bash
+      env:
+        PROJECT_DESIGN_VALUES: ${{ inputs.project-design-values }}
+        SHARED_DESIGN_VALUES: ${{ inputs.shared-design-values }}
       run: |
-        ARGS="--catalog ${{ github.action_path }}/../../../schema/catalog.xml --merged-output ${{ github.action_path }}/../../../plugin/com.aufweiss01.pdf/cfg/fo/attrs/design-values-merged.xml --summary"
-        if [ -n "${{ inputs.project-design-values }}" ]; then
-          ARGS="$ARGS --project-values ${{ inputs.project-design-values }}"
+        REPO="$GITHUB_ACTION_PATH/../../.."
+        ARGS=(--catalog "$REPO/schema/catalog.xml" --merged-output "$REPO/plugin/com.aufweiss01.pdf/cfg/fo/attrs/design-values-merged.xml" --summary)
+        if [ -n "$PROJECT_DESIGN_VALUES" ]; then
+          ARGS+=(--project-values "$PROJECT_DESIGN_VALUES")
         fi
-        if [ -n "${{ inputs.shared-design-values }}" ]; then
-          ARGS="$ARGS --shared-values ${{ inputs.shared-design-values }}"
+        if [ -n "$SHARED_DESIGN_VALUES" ]; then
+          ARGS+=(--shared-values "$SHARED_DESIGN_VALUES")
         fi
-        python ${{ github.action_path }}/check_design_values.py $ARGS
+        python "$GITHUB_ACTION_PATH/check_design_values.py" "${ARGS[@]}"
 
     - name: Build PDF
       shell: bash
+      env:
+        ROOT_MAP: ${{ inputs.root }}
+        FILTER_FILE: ${{ inputs.filter }}
+        OUTPUT_FOLDER: ${{ inputs.output-folder }}
       run: |
-        python ${{ github.action_path }}/build_pdf.py \
-          --input "${{ inputs.root }}" \
-          --output "${{ inputs.output-folder }}" \
-          --plugin-source ${{ github.action_path }}/../../../plugin/com.aufweiss01.pdf \
-          --summary
+        ARGS=(--input "$ROOT_MAP" --output "$OUTPUT_FOLDER" --plugin-source "$GITHUB_ACTION_PATH/../../../plugin/com.aufweiss01.pdf" --summary)
+        if [ -n "$FILTER_FILE" ]; then
+          ARGS+=(--filter "$FILTER_FILE")
+        else
+          ARGS+=(--no-filter)
+        fi
+        python "$GITHUB_ACTION_PATH/build_pdf.py" "${ARGS[@]}"

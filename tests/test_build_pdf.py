@@ -197,6 +197,93 @@ class RunPdfBuildTest(unittest.TestCase):
         self.assertIn("-Dclean-preprocess.use-result-filename=false", called_cmd)
         self.assertIn("-v", called_cmd)
 
+    @patch("build_pdf.subprocess.run")
+    def test_filter_is_passed_to_dita_ot(self, run_mock):
+        run_mock.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        build_pdf.run_pdf_build(
+            "dita", "test.ditamap", "out", "aufweiss01-pdf", Path("a b.ditaval")
+        )
+        self.assertIn("--filter=a b.ditaval", run_mock.call_args[0][0])
+
+    def test_no_filter_parameter_without_filter(self):
+        command = build_pdf.build_command("dita", "test.ditamap", "out", "pdf")
+        self.assertFalse([part for part in command if part.startswith("--filter")])
+
+
+class FilterTest(unittest.TestCase):
+    """DITA-052: the filter file is named explicitly, never found silently."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.contents = Path(folder.name) / "contents"
+        self.filters = self.contents / "filters"
+        self.filters.mkdir(parents=True)
+        self.ditamap = self.contents / "manual.ditamap"
+        self.same_name = self.filters / "manual.ditaval"
+        self.other = self.filters / "x200.xl.ditaval"
+        self.same_name.write_text("<val/>")
+        self.other.write_text("<val/>")
+
+    def _determine(self, answers=None, filter_argument=None, no_filter=False):
+        # answers=None: no interactive window, a question fails the test.
+        side_effect = answers if answers is not None else AssertionError("asked")
+        with patch("build_pdf.is_interactive", return_value=answers is not None), \
+                patch("builtins.input", side_effect=side_effect) as input_mock, \
+                patch("builtins.print"):
+            result = build_pdf.determine_filter(
+                filter_argument, no_filter, self.ditamap
+            )
+        self.questions = input_mock.call_count
+        return result
+
+    def test_explicit_filter_is_used_without_question(self):
+        self.assertEqual(self._determine([], str(self.other)), self.other)
+        self.assertEqual(self.questions, 0)
+
+    def test_missing_explicit_filter_raises_error(self):
+        with self.assertRaises(FileNotFoundError):
+            self._determine(None, str(self.filters / "missing.ditaval"))
+
+    def test_no_filter_skips_the_question(self):
+        self.assertIsNone(self._determine([], no_filter=True))
+        self.assertEqual(self.questions, 0)
+
+    def test_without_window_no_question_and_no_silent_filter(self):
+        # A filter with the name of the main map exists but must not be used.
+        self.assertIsNone(self._determine(None))
+
+    def test_enter_accepts_filter_with_name_of_main_map(self):
+        self.assertEqual(self._determine([""]), self.same_name)
+
+    def test_no_then_other_name_from_filters_folder(self):
+        self.assertEqual(self._determine(["n", "x200.xl.ditaval"]), self.other)
+
+    def test_no_then_enter_means_no_filter(self):
+        self.assertIsNone(self._determine(["n", ""]))
+
+    def test_unclear_answer_is_asked_again(self):
+        self.assertEqual(self._determine(["maybe", "y"]), self.same_name)
+
+    def test_without_matching_file_only_the_name_is_asked(self):
+        self.same_name.unlink()
+        self.assertIsNone(self._determine([""]))
+        self.assertEqual(self.questions, 1)
+
+    def test_unknown_name_is_asked_again(self):
+        self.assertEqual(
+            self._determine(["n", "typo.ditaval", f'"{self.other}"']), self.other
+        )
+
+    def test_pipeline_is_never_interactive(self):
+        terminal = MagicMock()
+        terminal.isatty.return_value = True
+        with patch.object(sys, "stdin", terminal), patch.object(sys, "stdout", terminal):
+            with patch.dict("os.environ", {"CI": "true"}):
+                self.assertFalse(build_pdf.is_interactive())
+            with patch.dict("os.environ", {}, clear=True):
+                self.assertTrue(build_pdf.is_interactive())
+
 
 class ChecksumTest(unittest.TestCase):
     def test_only_dita_files_below_root_are_covered(self):
@@ -252,6 +339,7 @@ class MainIntegrationTest(unittest.TestCase):
             "--output", str(Path(tmp) / "out"),
             "--dita-ot", str(dita_executable),
             "--plugin-source", str(plugin_source),
+            "--no-filter",
         ]
 
     def _side_effect(self, build_result, during_build=None):
@@ -324,6 +412,49 @@ class MainIntegrationTest(unittest.TestCase):
                 testargs = self._args(tmp, dita_executable, plugin_source, contents)
                 with patch.object(sys, "argv", testargs):
                     self.assertEqual(build_pdf.main(), 1)
+
+    def test_missing_filter_stops_before_dita_ot_is_called(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dita_executable, plugin_source, contents = self._setup(tmp)
+            testargs = self._args(tmp, dita_executable, plugin_source, contents)
+            testargs[-1:] = ["--filter", str(contents / "missing.ditaval")]
+            with patch("build_pdf.subprocess.run") as run_mock:
+                with patch.object(sys, "argv", testargs):
+                    self.assertEqual(build_pdf.main(), 1)
+                run_mock.assert_not_called()
+
+    def test_unsafe_path_stops_before_dita_ot_is_called(self):
+        # bin/dita runs "eval" on its arguments: $(...) would be executed.
+        for option, value in (
+            ("--input", "contents/$(touch pwned).ditamap"),
+            ("--output", "out`touch pwned`"),
+            ("--filter", "$(touch pwned).ditaval"),
+        ):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as tmp:
+                dita_executable, plugin_source, contents = self._setup(tmp)
+                testargs = self._args(tmp, dita_executable, plugin_source, contents)
+                testargs.remove("--no-filter")
+                if option == "--filter":
+                    path = contents / value
+                    path.write_text("<val/>")
+                    testargs += [option, str(path)]
+                else:
+                    testargs[testargs.index(option) + 1] = value
+                with patch("build_pdf.subprocess.run") as run_mock:
+                    with patch.object(sys, "argv", testargs):
+                        self.assertEqual(build_pdf.main(), 1)
+                    run_mock.assert_not_called()
+
+
+class SafePathTest(unittest.TestCase):
+    def test_usual_paths_are_accepted(self):
+        for path in ("contents/project_content.ditamap", "C:/Doku (neu)/f\u00fcr A/x.ditaval"):
+            build_pdf.check_safe_path("Main map", path)
+
+    def test_message_cannot_contain_a_workflow_command(self):
+        with self.assertRaises(ValueError) as caught:
+            build_pdf.check_safe_path("Main map", "a$\n::add-mask::x")
+        self.assertNotIn("\n", str(caught.exception))
 
 
 if __name__ == "__main__":

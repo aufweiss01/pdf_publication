@@ -23,6 +23,20 @@ Source protection (DITA-012, protocol section 4, findings from DITA-003):
     the build. A modified, deleted or added file blocks the build and is
     reported with a restore hint.
 
+Filter file (DITA-052):
+  - --filter passes a DITAVAL file to DITA-OT. A missing file aborts the
+    run before the build starts.
+  - The module never picks a filter silently by its name. Without --filter
+    and --no-filter, a start in an interactive window asks; without an
+    interactive window (pipeline) the build runs without a filter.
+  - The log always names the filter file or "no filter".
+
+Safe file names (DITA-052): the start script of DITA-OT 4.4 (bin/dita)
+passes its arguments through the shell command "eval". A file name such as
+"$(command).ditamap" would be executed, however carefully it is passed to
+the script. Paths with such characters are therefore rejected before
+DITA-OT is called.
+
 Plugin installation: the plugin is copied to <DITA_HOME>/plugins/ and
 reloaded with "dita install" (no argument). DITA-OT 4.4 does not detect a
 newly copied plugin without this step ("[DOTA001F] '<transtype>' is not a
@@ -31,14 +45,17 @@ recognized transformation type", verified).
 Usage:
   python build_pdf.py --input <root.ditamap> --output <output_folder> \\
       --plugin-source <path-to-plugin-folder> [--dita-ot <path>]
+      [--filter <file.ditaval> | --no-filter]
       [--transtype aufweiss01-pdf] [--source-root <folder>] [--summary]
 
-Return code: 1 if the log contains an E/F message, the DITA-OT process
-exits with a non-zero code, or a source file was changed; otherwise 0.
+Return code: 1 if a path contains an unsafe character, the filter file is
+missing, the log contains an E/F message, the DITA-OT process exits with a
+non-zero code, or a source file was changed; otherwise 0.
 """
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -49,6 +66,10 @@ MESSAGE_ID_PATTERN = re.compile(r"\[[A-Z]{4}\d{3}([EFW])\]")
 
 # Parameter that keeps DITA-OT from overwriting source files (DITA-003).
 SOURCE_PROTECTION_PARAMETER = "-Dclean-preprocess.use-result-filename=false"
+
+# Characters that the start scripts of DITA-OT (bin/dita, bin/dita.bat) may
+# interpret as commands or variables.
+UNSAFE_CHARACTERS = "$`\"\r\n" + ("%&^|<>" if os.name == "nt" else "\\")
 
 # File types covered by the checksum safety net.
 SOURCE_SUFFIXES = (".dita", ".ditamap")
@@ -113,13 +134,90 @@ def reload_plugins(dita_executable):
     return result
 
 
-def build_command(dita_executable, ditamap, output_dir, transtype):
+def check_safe_path(label, path):
+    """
+    Raises ValueError if a path contains a character that the start script
+    of DITA-OT could execute. The path is printed with "?" instead of
+    anything but harmless characters, so that it cannot act as a workflow
+    command in the log.
+    """
+    if any(character in UNSAFE_CHARACTERS for character in str(path)):
+        shown = re.sub(r"[^\w ./\\:()-]", "?", str(path))
+        raise ValueError(
+            f"{label}: the path contains characters that are not allowed "
+            f"({shown}). Please rename the file or folder."
+        )
+
+
+def is_interactive():
+    """
+    True if somebody can answer a question: input and output are a window
+    and the run is not part of a pipeline (GitHub sets CI=true).
+    """
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return False
+    return bool(sys.stdin and sys.stdin.isatty()
+                and sys.stdout and sys.stdout.isatty())
+
+
+def ask_for_filter(ditamap):
+    """
+    Asks for the filter file. A file contents/filters/<name of the main
+    map>.ditaval is only suggested, never used without confirmation.
+    Other names are looked up as a path first, then in the filters folder.
+    Returns a Path, or None for a build without a filter.
+    """
+    ditamap = Path(ditamap)
+    filters_folder = ditamap.parent / "filters"
+    suggestion = filters_folder / (ditamap.stem + ".ditaval")
+
+    if suggestion.is_file():
+        print(f"Filter file with the name of the main map: {suggestion}")
+        while True:
+            answer = input("Use this filter? [Y/n] ").strip().lower()
+            if answer in ("", "y", "yes"):
+                return suggestion
+            if answer in ("n", "no"):
+                break
+            print("Please answer y or n.")
+
+    while True:
+        answer = input(
+            "Name of another filter file [Enter = no filter]: "
+        ).strip().strip('"').strip()
+        if not answer:
+            return None
+        for candidate in (Path(answer), filters_folder / answer):
+            if candidate.is_file():
+                return candidate
+        print(f"File not found: {answer}")
+        available = sorted(p.name for p in filters_folder.glob("*.ditaval"))
+        if available:
+            print(f"Available in {filters_folder}: {', '.join(available)}")
+
+
+def determine_filter(filter_argument, no_filter, ditamap):
+    """
+    Returns the filter file as Path, or None for a build without a filter.
+    Raises FileNotFoundError if --filter names a missing file.
+    """
+    if filter_argument:
+        path = Path(filter_argument)
+        if not path.is_file():
+            raise FileNotFoundError(f"Filter file not found: {path}")
+        return path
+    if no_filter or not is_interactive():
+        return None
+    return ask_for_filter(ditamap)
+
+
+def build_command(dita_executable, ditamap, output_dir, transtype, filter_file=None):
     """
     DITA-OT command line for the PDF build. Verbose mode (-v) is needed
     for message IDs in the log (protocol section 4); the source protection
-    parameter is always set (DITA-012).
+    parameter is always set (DITA-012). filter_file is optional.
     """
-    return [
+    command = [
         str(dita_executable),
         "-i", str(ditamap),
         "-f", transtype,
@@ -127,16 +225,19 @@ def build_command(dita_executable, ditamap, output_dir, transtype):
         SOURCE_PROTECTION_PARAMETER,
         "-v",
     ]
+    if filter_file:
+        command.append(f"--filter={filter_file}")
+    return command
 
 
-def run_pdf_build(dita_executable, ditamap, output_dir, transtype):
+def run_pdf_build(dita_executable, ditamap, output_dir, transtype, filter_file=None):
     """
     Calls DITA-OT. Returns (log_text, returncode); log_text is stdout and
     stderr combined. The return code is kept (safety net for hard crashes
     without message ID).
     """
     result = subprocess.run(
-        build_command(dita_executable, ditamap, output_dir, transtype),
+        build_command(dita_executable, ditamap, output_dir, transtype, filter_file),
         capture_output=True, text=True
     )
     log_text = result.stdout + "\n" + result.stderr
@@ -211,6 +312,16 @@ def parse_args():
         "--plugin-source", required=True, metavar="PATH",
         help="Path to the com.aufweiss01.pdf plugin folder in this repo."
     )
+    filter_group = parser.add_mutually_exclusive_group()
+    filter_group.add_argument(
+        "--filter", metavar="DITAVAL",
+        help="Filter file for the build, e.g. "
+             "contents/filters/project_content.ditaval."
+    )
+    filter_group.add_argument(
+        "--no-filter", action="store_true",
+        help="Build without a filter and without asking."
+    )
     parser.add_argument("--transtype", default="aufweiss01-pdf")
     parser.add_argument(
         "--source-root", metavar="FOLDER",
@@ -230,6 +341,22 @@ def main():
         print(f"::error::{e}")
         return 1
 
+    try:
+        check_safe_path("Main map", args.input)
+        check_safe_path("Output folder", args.output)
+        filter_file = determine_filter(args.filter, args.no_filter, args.input)
+        if filter_file:
+            check_safe_path("Filter file", filter_file)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"::error::{e}")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print()
+        print("::error::Aborted: no answer to the question about the filter file.")
+        return 1
+    print(f"Main map: {args.input}")
+    print(f"Filter: {filter_file if filter_file else 'no filter'}", flush=True)
+
     install_plugin(dita_executable, args.plugin_source)
 
     try:
@@ -242,7 +369,7 @@ def main():
     checksums_before = compute_checksums(source_root)
 
     log_text, returncode = run_pdf_build(
-        dita_executable, args.input, args.output, args.transtype
+        dita_executable, args.input, args.output, args.transtype, filter_file
     )
     matches = evaluate_log(log_text)
 

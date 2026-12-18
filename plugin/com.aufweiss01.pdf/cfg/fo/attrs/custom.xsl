@@ -47,6 +47,18 @@
   <!-- generate-front-cover is NOT set here but in fo/xsl/custom.xsl, coupled to the -->
   <!-- existence of a titlepage topic (avoids an empty cover page) - see there. -->
 
+  <!-- DITA-052: title page counted in roman numbers like imprint and table of -->
+  <!-- contents (no number is shown on these pages). -->
+  <xsl:attribute-set name="page-sequence.cover">
+    <xsl:attribute name="format">i</xsl:attribute>
+  </xsl:attribute-set>
+
+  <!-- DITA-052: the content restarts with page 1. Without this, FOP would add an -->
+  <!-- empty page after the table of contents so that page 1 is a right-hand page. -->
+  <xsl:attribute-set name="page-sequence.toc">
+    <xsl:attribute name="force-page-count">no-force</xsl:attribute>
+  </xsl:attribute-set>
+
   <xsl:attribute-set name="titlepage.block">
     <xsl:attribute name="text-align">center</xsl:attribute>
     <xsl:attribute name="space-before">20mm</xsl:attribute>
@@ -68,19 +80,9 @@
     <xsl:attribute name="space-before">8mm</xsl:attribute>
   </xsl:attribute-set>
 
-  <xsl:attribute-set name="titlepage.doc-id">
-    <xsl:attribute name="font-size">10pt</xsl:attribute>
-    <xsl:attribute name="color">#666666</xsl:attribute>
-  </xsl:attribute-set>
-
   <xsl:attribute-set name="titlepage.company-name">
     <xsl:attribute name="font-size">14pt</xsl:attribute>
     <xsl:attribute name="space-before">30mm</xsl:attribute>
-  </xsl:attribute-set>
-
-  <xsl:attribute-set name="titlepage.doc-date">
-    <xsl:attribute name="font-size">10pt</xsl:attribute>
-    <xsl:attribute name="space-before">4mm</xsl:attribute>
   </xsl:attribute-set>
 
   <xsl:attribute-set name="titlepage.product-image">
